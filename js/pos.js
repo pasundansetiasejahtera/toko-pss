@@ -75,17 +75,18 @@ ACT.posExtra = () => {
   const m = openModal({ title: 'Baris tambahan (tanpa stok)', body: '<div class="fld"><label>Keterangan</label><input class="in" id="xN" list="xL" placeholder="mis. Ongkos kirim / Jasa pasang"><datalist id="xL"><option>Ongkos kirim</option><option>Jasa pasang</option><option>Bongkar muat</option></datalist></div><div class="grid2"><div class="fld"><label>Jumlah</label><input class="in m" id="xQ" inputmode="decimal" value="1"></div><div class="fld"><label>Harga (Rp)</label><input class="in m" id="xH" data-money inputmode="numeric"></div></div><div id="xE" class="err hidden"></div>', foot: '<button class="btn" data-x>Batal</button><button class="btn pri" id="xOk">Tambah</button>' });
   $('#xOk', m.el).onclick = () => { const nm = $('#xN', m.el).value.trim(), q = num(String($('#xQ', m.el).value).replace(',', '.')), h = mv($('#xH', m.el)); if (!nm || q <= 0 || h <= 0) { $('#xE', m.el).textContent = 'Isi keterangan, jumlah, dan harga.'; $('#xE', m.el).classList.remove('hidden'); return; } POS.cart.push({ id_barang: '', nama: nm, sat: 'ls', qty: q, harga: h, manual: false }); m.close(); PAGES.pos.cart(); };
 };
+let BON_NEXT = null, BON_PRE = null;   // alur "Catat sisa sebagai bon": DP yang dibawa saat memilih pelanggan
 ACT.posPel = () => {
-  const m = openModal({ title: 'Pilih pelanggan', body: '', wide: true }); let q = '';
+  const m = openModal({ title: 'Pilih pelanggan', body: '', wide: true, onClose: () => { BON_NEXT = null; } }); let q = '';
   const draw = () => {
     const ql = q.toLowerCase(), list = S.customers.filter(c => !ql || (c.nama + ' ' + c.telp).toLowerCase().includes(ql)).slice(0, 40);
     m.setBody('<div class="row mb"><input class="in" id="plQ" placeholder="🔍 Cari nama / HP…" value="' + esc(q) + '"><button class="btn pri" id="plNew">＋ Baru</button></div><button class="btn blk mb" data-pick="">👤 Pelanggan umum (tanpa data)</button>' +
       (list.length ? '<div class="list">' + list.map(c => '<div class="it" style="cursor:pointer" data-pick="' + esc(c.id_pelanggan) + '"><div class="sp"><b>' + esc(c.nama) + '</b><div class="xs muted">' + esc(c.telp || '') + (c.alamat ? ' · ' + esc(c.alamat) : '') + '</div></div><span class="chip">' + esc(c.level) + '</span>' + (isOn(c.kredit) ? '<span class="chip ok">kredit</span>' : '') + (piutangPel(c.id_pelanggan) ? '<span class="chip warn">' + rp(piutangPel(c.id_pelanggan)) + '</span>' : '') + '</div>').join('') + '</div>' : '<div class="empty" style="padding:20px">Pelanggan tidak ditemukan.</div>'));
     const i = $('#plQ', m.el); i.oninput = e => { q = e.target.value; draw(); const n = $('#plQ', m.el); n.focus(); n.setSelectionRange(n.value.length, n.value.length); };
-    $('#plNew', m.el).onclick = () => { m.close(); pelForm(null, id => { if (id) pickPel(id); }); };
+    $('#plNew', m.el).onclick = () => { const b = BON_NEXT; m.close(); pelForm(null, id => { if (id) { pickPel(id); if (b) { BON_PRE = b; ACT.posPay(); } } }); };
   };
   draw();
-  m.el.addEventListener('click', e => { const p = e.target.closest('[data-pick]'); if (!p) return; pickPel(p.dataset.pick); m.close(); });
+  m.el.addEventListener('click', e => { const p = e.target.closest('[data-pick]'); if (!p) return; const b = BON_NEXT; pickPel(p.dataset.pick); m.close(); if (b && p.dataset.pick) { BON_PRE = b; ACT.posPay(); } });
 };
 function pickPel(id) { POS.pel = id; const c = pelOf(id); if (c) { POS.level = LV(c.level); if (c.alamat && !POS.kirim) POS.kirim = c.alamat; } POS.cart.forEach(l => { l.manual = false; }); repriceCart(); PAGES.pos.cart(); PAGES.pos.grid(); }
 
@@ -109,11 +110,14 @@ ACT.posPay = () => {
   if (!own && T.diskon > Math.round(T.sub * num(c.diskon_maks_kasir) / 100)) { toast('Diskon melebihi batas kasir (' + c.diskon_maks_kasir + '%). Minta Owner.', 'bad'); return; }
   if (num(c.blokir_stok)) { const need = {}; POS.cart.forEach(l => { if (l.id_barang) need[l.id_barang] = (need[l.id_barang] || 0) + baseQty(l); }); const k = Object.keys(need).map(barangOf).filter(Boolean).find(b => num(b.stok) + 1e-9 < need[b.id_barang]); if (k) { toast('Stok ' + k.nama + ' tidak cukup untuk nota ini', 'bad'); return; } }
   const kreditOk = pel && isOn(pel.kredit); let metode = 'Tunai', tunai = 0, dp = 0, dpm = 'Tunai', jt = addDaysStr(todayStr(), num(c.jatuh_tempo_hari) || 14);
+  const pre = BON_PRE; BON_PRE = null;
+  if (pre) { if (kreditOk) { metode = 'Kredit'; dp = pre.dp; } else { tunai = pre.dp; toast('Pelanggan ini belum boleh kredit. Minta Owner mencentang “Boleh beli kredit” di data pelanggan.', 'bad'); } }
   const m = openModal({ title: 'Pembayaran', body: '', foot: '' });
+  const bonBtn = () => (metode === 'Tunai' && tunai > 0 && tunai < T.total) ? '<button class="btn blk mt" data-bon>📝 Catat sisa sebagai bon (' + rp(T.total - tunai) + ')</button>' : '';
   const draw = () => {
     const kem = tunai - T.total, quick = [...new Set([T.total, Math.ceil(T.total / 50000) * 50000, Math.ceil(T.total / 100000) * 100000, 500000, 1000000].filter(x => x >= T.total))].slice(0, 4);
     m.setBody('<div class="c mb"><div class="muted sm">Total tagihan' + (pel ? ' · ' + esc(pel.nama) : '') + '</div><div style="font-size:34px;font-weight:800;color:var(--primary)">' + rp(T.total) + '</div></div><div class="seg mb" style="flex-wrap:wrap">' + METODE.map(x => '<button class="' + (metode === x ? 'on' : '') + '" data-met="' + x + '"' + (x === 'Kredit' && !kreditOk ? ' disabled style="opacity:.45"' : '') + '>' + x + '</button>').join('') + '</div>' +
-      (metode === 'Tunai' ? '<div class="fld"><label>Uang diterima</label><input class="in m" id="pTunai" data-money inputmode="numeric" style="font-size:22px;font-weight:700;min-height:54px" value="' + (tunai ? rpn(tunai) : '') + '" placeholder="0"></div><div class="quick mb">' + quick.map(q => '<button class="btn" data-q="' + q + '">' + (q === T.total ? 'Uang pas' : rpn(q)) + '</button>').join('') + '</div><div class="c b" id="pKem" style="font-size:18px;color:' + (kem >= 0 ? 'var(--ok)' : 'var(--bad)') + '">' + (tunai ? (kem >= 0 ? 'Kembalian ' + rp(kem) : 'Kurang ' + rp(-kem)) : '&nbsp;') + '</div>'
+      (metode === 'Tunai' ? '<div class="fld"><label>Uang diterima</label><input class="in m" id="pTunai" data-money inputmode="numeric" style="font-size:22px;font-weight:700;min-height:54px" value="' + (tunai ? rpn(tunai) : '') + '" placeholder="0"></div><div class="quick mb">' + quick.map(q => '<button class="btn" data-q="' + q + '">' + (q === T.total ? 'Uang pas' : rpn(q)) + '</button>').join('') + '</div><div class="c b" id="pKem" style="font-size:18px;color:' + (kem >= 0 ? 'var(--ok)' : 'var(--bad)') + '">' + (tunai ? (kem >= 0 ? 'Kembalian ' + rp(kem) : 'Kurang ' + rp(-kem)) : '&nbsp;') + '</div><div id="pBon">' + bonBtn() + '</div>'
       : metode === 'Kredit' ? '<div class="note mb">Piutang <b>' + esc(pel ? pel.nama : '') + '</b> saat ini ' + rp(pel ? piutangPel(pel.id_pelanggan) : 0) + (num(pel && pel.limit_kredit) ? ' · limit ' + rp(pel.limit_kredit) : '') + '</div><div class="grid2"><div class="fld"><label>DP / uang muka (Rp)</label><input class="in m" id="pDp" data-money inputmode="numeric" value="' + (dp ? rpn(dp) : '') + '" placeholder="0"></div><div class="fld"><label>Jatuh tempo</label><input type="date" class="in" id="pJt" value="' + jt + '"></div></div>' + (dp ? '<div class="fld"><label>DP dibayar via</label><select class="sel" id="pDpm">' + METODE_BAYAR.map(x => '<option' + (dpm === x ? ' selected' : '') + '>' + x + '</option>').join('') + '</select></div>' : '') + '<div class="c b" id="pSisa">Sisa piutang ' + rp(Math.max(0, T.total - dp)) + '</div>'
       : '<div class="note c">Pastikan pembayaran ' + metode + ' sudah diterima sebelum konfirmasi.</div>') + (!kreditOk && pel ? '<div class="hint mt c">Kredit belum diizinkan untuk pelanggan ini (diatur Owner).</div>' : !pel ? '<div class="hint mt c">Pilih pelanggan terdaftar untuk opsi Kredit.</div>' : ''));
     m.setFoot('<button class="btn" data-x>Batal</button><button class="btn pri lg sp" id="pOk"' + (metode === 'Tunai' && tunai < T.total ? ' disabled' : '') + '>✓ Konfirmasi</button>');
@@ -121,6 +125,12 @@ ACT.posPay = () => {
   draw();
   m.el.addEventListener('click', e => {
     const b = e.target.closest('[data-met]'); if (b && !b.disabled) { metode = b.dataset.met; draw(); return; } const q = e.target.closest('[data-q]'); if (q) { tunai = +q.dataset.q; draw(); return; }
+    if (e.target.closest('[data-bon]')) {
+      if (!(tunai > 0 && tunai < T.total)) return;
+      if (!pel) { BON_NEXT = { dp: tunai }; m.close(); toast('Pilih pelanggan untuk mencatat bon', 'ok'); ACT.posPel(); return; }
+      if (!kreditOk) { toast('Pelanggan ini belum boleh kredit. Minta Owner mencentang “Boleh beli kredit” di data pelanggan.', 'bad'); return; }
+      metode = 'Kredit'; dp = tunai; dpm = 'Tunai'; draw(); return;
+    }
     if (e.target.closest('#pOk')) {
       if (metode === 'Tunai' && tunai < T.total) return;
       if (metode === 'Kredit') { dp = mv($('#pDp', m.el)); jt = $('#pJt', m.el).value || jt; if (dp > T.total) { toast('DP melebihi total', 'bad'); return; } const lim = num(pel.limit_kredit); if (lim > 0 && piutangPel(pel.id_pelanggan) + T.total - dp > lim) { toast('Melebihi limit kredit pelanggan (' + rp(lim) + ')', 'bad'); return; } }
@@ -128,7 +138,7 @@ ACT.posPay = () => {
     }
   });
   m.el.addEventListener('input', e => {
-    if (e.target.id === 'pTunai') { tunai = mv(e.target); const kem = tunai - T.total; $('#pOk', m.el).disabled = tunai < T.total; const x = $('#pKem', m.el); x.style.color = kem >= 0 ? 'var(--ok)' : 'var(--bad)'; x.textContent = tunai ? (kem >= 0 ? 'Kembalian ' + rp(kem) : 'Kurang ' + rp(-kem)) : ''; }
+    if (e.target.id === 'pTunai') { tunai = mv(e.target); const kem = tunai - T.total; $('#pOk', m.el).disabled = tunai < T.total; const x = $('#pKem', m.el); x.style.color = kem >= 0 ? 'var(--ok)' : 'var(--bad)'; x.textContent = tunai ? (kem >= 0 ? 'Kembalian ' + rp(kem) : 'Kurang ' + rp(-kem)) : ''; const bw = $('#pBon', m.el); if (bw) bw.innerHTML = bonBtn(); }
     if (e.target.id === 'pDp') { const had = dp > 0; dp = mv(e.target); $('#pSisa', m.el).textContent = 'Sisa piutang ' + rp(Math.max(0, T.total - dp)); if ((dp > 0) !== had) { draw(); const n = $('#pDp', m.el); n.focus(); n.setSelectionRange(n.value.length, n.value.length); } }
   });
   m.el.addEventListener('change', e => { if (e.target.id === 'pDpm') dpm = e.target.value; if (e.target.id === 'pJt') jt = e.target.value; });
